@@ -2917,11 +2917,12 @@ PLATFORM_RULES_URL = f"{BASE_URL}/web/api/v2.1/detection-library/platform-rules"
 def test_get_platform_rules(requests_mock):
     """
     Given:
-        - A Detection Library response with two rules tagged emergingThreat and a next page cursor.
+        - A Detection Library response with one rule tagged emergingThreat and no next page.
     When:
         - Running sentinelone-get-platform-rules with an account scope.
     Then:
-        - The scope and tag are sent to the API, the rules are parsed and the next cursor is returned.
+        - The scope and tag are sent to the API and the rule is parsed.
+        - No cursor is returned, since there is no next page.
     """
     requests_mock.get(PLATFORM_RULES_URL, json=util_load_json("test_data/get_platform_rules_raw_response.json"))
 
@@ -2935,16 +2936,40 @@ def test_get_platform_rules(requests_mock):
     assert qs["scopeid"] == ["123"]
     assert qs["limit"] == ["10"]
 
-    rules = results[0].outputs
-    assert [rule["Name"] for rule in rules] == [
-        "Emerging Threat - Suspicious Rundll32 Child Process",
-        "Emerging Threat - Webshell Dropped By IIS",
-    ]
-    assert rules[0]["ID"] == "11111111-aaaa-bbbb-cccc-000000000001"
-    assert rules[0]["RuleInstanceIds"] == ["900001", "900002", "900003"]
+    assert len(results) == 1
     assert results[0].outputs_prefix == "SentinelOne.PlatformRule"
+    assert results[0].outputs == [
+        {
+            "ID": "1000000000000000010",
+            "Name": "Browser Launch with Suspicious Calendaromatic Command-Line Arguments",
+            "Severity": "High",
+            "Status": "Active",
+            "Tags": ["autoDefault", "emergingThreat"],
+            "Sources": ["SentinelOne"],
+            "AttackSurfaces": ["Endpoint"],
+            "RuleInstanceIds": ["1000000000000000012", "1000000000000000011"],
+        }
+    ]
+
+
+def test_get_platform_rules_returns_next_page_cursor(requests_mock):
+    """
+    Given:
+        - A Detection Library response that has a next page cursor.
+    When:
+        - Running sentinelone-get-platform-rules.
+    Then:
+        - The cursor is returned in a separate result, so the next page can be requested.
+    """
+    raw_response = util_load_json("test_data/get_platform_rules_raw_response.json")
+    raw_response["pagination"]["nextCursor"] = "ZHVtbXktY3Vyc29y"
+    requests_mock.get(PLATFORM_RULES_URL, json=raw_response)
+
+    results = sentinelone_v2.get_platform_rules(_make_client(), {"scope_level": "global"})
+
+    assert len(results) == 2
     assert results[1].outputs_prefix == "SentinelOne.Cursor.PlatformRule"
-    assert results[1].outputs == "YWdlbnRfaWQ6NTgwMjkzODE="
+    assert results[1].outputs == "ZHVtbXktY3Vyc29y"
 
 
 GRAPHQL_ALERTS_URL = f"{BASE_URL}/web/api/v2.1/unifiedalerts/graphql"
