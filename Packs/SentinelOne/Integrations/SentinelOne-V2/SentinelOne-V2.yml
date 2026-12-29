@@ -1778,7 +1778,7 @@ script:
     - description: A comma-separated list of additionals fields to display.
       name: columns
       isArray: true
-    description: Returns all Deep Visibility events that match the query.
+    description: Returns all Deep Visibility events that match the query. This command uses the Deep Visibility API. The ***sentinelone-run-sdl-query*** command uses the newer Event Search API, which has a different query syntax.
     name: sentinelone-get-events
     outputs:
     - contextPath: SentinelOne.Event.ProcessUID
@@ -1863,7 +1863,7 @@ script:
     - description: Query end date, for example, "2019-08-03T04:49:26.257525Z".
       name: to_date
       required: true
-    description: Runs a Deep Visibility query and returns the queryId. You can use the queryId for all other commands, such as the sentinelone-get-events command.
+    description: Runs a Deep Visibility query and returns the queryId. You can use the queryId for all other commands, such as the sentinelone-get-events command. This command uses the Deep Visibility API. The ***sentinelone-run-sdl-query*** command uses the newer Event Search API, which has a different query syntax.
     name: sentinelone-create-query
     outputs:
     - contextPath: SentinelOne.Query.FromDate
@@ -1885,7 +1885,7 @@ script:
     - defaultValue: "50"
       description: Maximum number of items to return (1-100).
       name: limit
-    description: Returns a list of Deep Visibility events from query by event type - process.
+    description: Returns a list of Deep Visibility events from query by event type - process. This command uses the Deep Visibility API. The ***sentinelone-run-sdl-query*** command uses the newer Event Search API, which has a different query syntax.
     name: sentinelone-get-processes
     outputs:
     - contextPath: SentinelOne.Event.ParentProcessID
@@ -3654,13 +3654,52 @@ script:
       name: timeout
     - name: query_id
       description: "QueryId. Example: pq3be5e2747f716cxxxxxxxxxxxxx20a0."
-    description: Automate a power query and return the query results. (The maximum timeout of 300 seconds is allowed.)
+    description: Automate a power query and return the query results. (The maximum timeout of 300 seconds is allowed.) This command uses the Deep Visibility API. The ***sentinelone-run-sdl-query*** command uses the newer Event Search API, which has a different query syntax.
     name: sentinelone-get-power-query-results
     outputs:
     - contextPath: SentinelOne.PowerQuery.ResultIndex
       description: Result from the power query in list of objects format.
       type: List
     polling: true
+  - arguments:
+    - name: query
+      required: true
+      description: 'The query to run. For a LOG query, the event filter, for example: "event.type = ''Process Creation''". For a PQ (PowerQuery) query, the full PowerQuery, for example: "event.type = ''Process Creation'' | group ct = count() by src.process.name | sort -ct | limit 10".'
+    - name: query_type
+      auto: PREDEFINED
+      predefined:
+      - PQ
+      - LOG
+      defaultValue: PQ
+      description: The type of query. LOG returns events that match a filter, and PQ runs a PowerQuery.
+    - name: start_time
+      defaultValue: 1h
+      description: 'The start of the time range, relative to now or absolute. Example: "1h", "2d", "2026-12-01T00:00:00Z".'
+    - name: end_time
+      defaultValue: 0h
+      description: 'The end of the time range, relative to now or absolute. Example: "0h", "1h", "2026-12-02T00:00:00Z".'
+    - name: limit
+      description: The maximum number of events to return. Relevant only for the LOG query type. Default is 100.
+    - name: account_ids
+      isArray: true
+      description: A comma-separated list of account IDs to run the query on. By default, the query runs on all the accounts the token can access.
+    - name: scheme
+      defaultValue: edr
+      description: The data scheme to query.
+    - name: timeout
+      description: The maximum time in seconds to wait for the query to complete. Default is 60.
+    description: Runs an Event Search query (LOG or PowerQuery), waits for it to complete and returns the results. The command uses the Event Search API, which has a different query syntax than the Deep Visibility commands. The API token must belong to a user that has the Skylight Query API view permission. Relevant for API version 2.1.
+    name: sentinelone-run-sdl-query
+    outputs:
+    - contextPath: SentinelOne.SDLQuery.ID
+      description: The ID of the Event Search query.
+      type: String
+    - contextPath: SentinelOne.SDLQuery.QueryType
+      description: The type of the query, LOG or PQ.
+      type: String
+    - contextPath: SentinelOne.SDLQuery.Results
+      description: The query results as a list of rows. If the results are not in the expected format, they are returned as received.
+      type: Unknown
   - arguments: []
     description: Returns the list of fields for an incident type.
     name: get-mapping-fields
@@ -3685,7 +3724,7 @@ script:
     - description: 'The queryId that is returned when creating a query under Create Query. Example: "q1xx2xx3". Get the query_id from the "get-query-id" command.'
       name: query_id
       required: true
-    description: Returns status of a Deep Visibility Query.
+    description: Returns status of a Deep Visibility Query. This command uses the Deep Visibility API. The ***sentinelone-run-sdl-query*** command uses the newer Event Search API, which has a different query syntax.
     name: sentinelone-get-dv-query-status
     outputs:
     - contextPath: SentinelOne.Query.Status.progressStatus

@@ -8,6 +8,7 @@ import traceback
 from datetime import datetime
 import zipfile
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 import urllib3
 
@@ -91,6 +92,15 @@ PLATFORM_RULE_SCOPE_LEVELS = ("global", "account", "site", "group")
 DEFAULT_PLATFORM_RULES_LIMIT = 50
 DEFAULT_UAM_ALERTS_LIMIT = 50
 UAM_ALERTS_MAX_PAGE_SIZE = 1000
+
+# Event Search (SDL long-running queries) API. It is served from the console host, outside of /web/api, and is
+# authenticated with a Bearer token instead of the ApiToken scheme used by the rest of the pack.
+SDL_QUERIES_PATH = "/sdl/v2/api/queries"
+SDL_FORWARD_TAG_HEADER = "X-Dataset-Query-Forward-Tag"
+SDL_QUERY_TYPES = ("LOG", "PQ")
+SDL_QUERY_POLL_INTERVAL_SECONDS = 1
+DEFAULT_SDL_QUERY_TIMEOUT_SECONDS = 60
+DEFAULT_SDL_LOG_QUERY_LIMIT = 100
 
 # Fields requested for every alert by the UAM GraphQL queries.
 UAM_ALERT_NODE_FIELDS = """
@@ -1860,6 +1870,48 @@ class Client(BaseClient):
         params = assign_params(queryId=query_id)
         response = self._http_request(method="GET", url_suffix=endpoint_url, params=params)
         return response.get("data", {})
+
+    def _sdl_queries_url(self, query_id: str = "") -> str:
+        """Build the Event Search API URL on the console host, which is the root of the web API base URL."""
+        base_url_parts = urlsplit(self._base_url)
+        url = f"{base_url_parts.scheme}://{base_url_parts.netloc}{SDL_QUERIES_PATH}"
+        return f"{url}/{query_id}" if query_id else url
+
+    def _sdl_headers(self, forward_tag: str = "") -> dict:
+        """The Event Search API takes the same token as the rest of the pack, as a Bearer token."""
+        token = self._headers.get("Authorization", "").removeprefix("ApiToken").strip()
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json"}
+        if forward_tag:
+            headers[SDL_FORWARD_TAG_HEADER] = forward_tag
+        return headers
+
+    def launch_sdl_query_request(self, payload: dict) -> tuple[dict, str]:
+        """Launch an Event Search query. Returns the response body and the forward tag to use in the next requests."""
+        response = self._http_request(
+            method="POST",
+            full_url=self._sdl_queries_url(),
+            headers=self._sdl_headers(),
+            json_data=payload,
+            resp_type="response",
+        )
+        return response.json(), response.headers.get(SDL_FORWARD_TAG_HEADER, "")
+
+    def poll_sdl_query_request(self, query_id: str, forward_tag: str) -> dict:
+        """Poll a launched Event Search query. The data field stays empty until the query completes."""
+        return self._http_request(
+            method="GET",
+            full_url=self._sdl_queries_url(query_id),
+            headers=self._sdl_headers(forward_tag),
+        )
+
+    def delete_sdl_query_request(self, query_id: str, forward_tag: str) -> None:
+        """Remove a launched Event Search query. The API expects this call once the query is complete."""
+        self._http_request(
+            method="DELETE",
+            full_url=self._sdl_queries_url(query_id),
+            headers=self._sdl_headers(forward_tag),
+            resp_type="response",
+        )
 
     def run_remote_script_request(
         self,
@@ -6090,6 +6142,102 @@ def get_power_query_results(client: Client, args: dict):
     return poll_power_query_results(client=client, cmd="sentinelone-get-power-query-results", args=args)
 
 
+def build_sdl_query_payload(args: dict) -> dict:
+    """Build the Event Search launch request from the command arguments."""
+    query_type = (args.get("query_type") or "PQ").upper()
+    if query_type not in SDL_QUERY_TYPES:
+        raise DemistoException(f"Invalid query_type. Choose from: {', '.join(SDL_QUERY_TYPES)}")
+    query = (args.get("query") or "").strip()
+    if not query:
+        raise DemistoException("The query cannot be empty.")
+
+    payload: dict = {
+        "queryType": query_type,
+        "startTime": args.get("start_time") or "1h",
+        "endTime": args.get("end_time") or "0h",
+        "scheme": args.get("scheme") or "edr",
+        "tenant": True,
+        "queryPriority": "LOW",
+    }
+    account_ids = argToList(args.get("account_ids"))
+    if account_ids:
+        payload["accountIds"] = account_ids
+
+    if query_type == "LOG":
+        payload["log"] = {
+            "filter": query,
+            "limit": arg_to_number(args.get("limit")) or DEFAULT_SDL_LOG_QUERY_LIMIT,
+            "ascending": False,
+        }
+    else:
+        payload["pq"] = {"query": query, "resultType": "TABLE"}
+    return payload
+
+
+def wait_for_sdl_query_data(client: Client, launched: dict, forward_tag: str, timeout: int) -> dict:
+    """Poll a launched Event Search query until its data is available, and return the final response."""
+    result = launched
+    query_id = launched.get("id", "")
+    deadline = time.time() + timeout
+    while result.get("data") is None:
+        if result.get("error"):
+            raise DemistoException(f"The Event Search query failed: {result['error']}")
+        if time.time() >= deadline:
+            raise DemistoException(f"The Event Search query [{query_id}] did not complete within {timeout} seconds.")
+        time.sleep(SDL_QUERY_POLL_INTERVAL_SECONDS)
+        result = client.poll_sdl_query_request(query_id, forward_tag)
+    return result
+
+
+def parse_sdl_query_results(query_type: str, data: dict):
+    """Turn the Event Search result data into a list of rows. Data in an unexpected shape is returned unchanged."""
+    if query_type == "LOG":
+        return [
+            {"Timestamp": match.get("timestamp"), **(match.get("values") or {})}
+            for match in (data.get("matches") or [])
+            if isinstance(match, dict)
+        ]
+    columns = [column.get("name") if isinstance(column, dict) else column for column in data.get("columns") or []]
+    if columns and isinstance(data.get("values"), list):
+        return [dict(zip(columns, row)) for row in data["values"]]
+    return data
+
+
+def run_sdl_query(client: Client, args: dict) -> CommandResults:
+    """
+    Runs an Event Search query (LOG or PQ), waits for it to complete and returns the results.
+    """
+    payload = build_sdl_query_payload(args)
+    timeout = arg_to_number(args.get("timeout")) or DEFAULT_SDL_QUERY_TIMEOUT_SECONDS
+
+    launched, forward_tag = client.launch_sdl_query_request(payload)
+    query_id = launched.get("id")
+    if not query_id:
+        raise DemistoException(f"The Event Search API did not return a query ID. Response: {launched}")
+
+    try:
+        result = wait_for_sdl_query_data(client, launched, forward_tag, timeout)
+    finally:
+        try:
+            client.delete_sdl_query_request(query_id, forward_tag)
+        except Exception as e:
+            demisto.debug(f"Failed to delete the Event Search query [{query_id}]: {str(e)}")
+
+    results = parse_sdl_query_results(payload["queryType"], result.get("data") or {})
+    readable_output = (
+        tableToMarkdown("Sentinel One - Event Search Results", results, removeNull=True)
+        if isinstance(results, list)
+        else "### Sentinel One - Event Search Results\n" + f"```json\n{json.dumps(results, indent=4)}\n```"
+    )
+    return CommandResults(
+        readable_output=readable_output,
+        outputs_prefix="SentinelOne.SDLQuery",
+        outputs_key_field="ID",
+        outputs={"ID": query_id, "QueryType": payload["queryType"], "Results": results},
+        raw_response=result,
+    )
+
+
 def list_installed_singu_mark_apps_command(client: Client, args: dict) -> CommandResults:
     """
     List all installed applications matching the input filter
@@ -7318,6 +7466,7 @@ def main():
             "sentinelone-get-remote-script-task-results": get_remote_script_results,
             "sentinelone-remote-script-automate-results": remote_script_automate_results,
             "sentinelone-get-power-query-results": get_power_query_results,
+            "sentinelone-run-sdl-query": run_sdl_query,
             "sentinelone-list-installed-singularity-marketplace-applications": list_installed_singu_mark_apps_command,
             "sentinelone-get-service-users": get_service_users_command,
             "sentinelone-threat-download-from-cloud": threat_download_from_cloud,
