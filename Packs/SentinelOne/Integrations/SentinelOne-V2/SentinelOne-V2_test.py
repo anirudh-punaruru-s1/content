@@ -4079,3 +4079,220 @@ def test_delete_firewall_rule(mocker, requests_mock, affected, expected_readable
         )
     with pytest.raises(sentinelone_v2.DemistoException, match="You must provide at least one rule filter parameter"):
         sentinelone_v2.delete_firewall_rule_command(client, {"tenant": "true"})
+
+
+SDL_QUERIES_URL = f"{BASE_URL}/sdl/v2/api/queries"
+SDL_QUERY_ID = "v2.dummy-query-id"
+SDL_FORWARD_TAG = "dummy-forward-tag"
+SDL_LOG_DATA = {
+    "estimatedMatchCount": 2,
+    "matches": [
+        {"timestamp": 1000, "values": {"src.process.name": "a.exe", "event.type": "Process Creation"}},
+        {"timestamp": 2000, "values": {"src.process.name": "b.exe", "event.type": "Process Creation"}},
+    ],
+}
+
+
+def _mock_sdl_query_flow(requests_mock, poll_responses: list, launch_data=None):
+    """Mock launch (with the forward tag header), poll and delete of an Event Search query."""
+    requests_mock.post(
+        SDL_QUERIES_URL,
+        json={"id": SDL_QUERY_ID, "stepsCompleted": 0, "stepsTotal": 1, "data": launch_data},
+        headers={"X-Dataset-Query-Forward-Tag": SDL_FORWARD_TAG},
+    )
+    requests_mock.get(f"{SDL_QUERIES_URL}/{SDL_QUERY_ID}", poll_responses)
+    return requests_mock.delete(f"{SDL_QUERIES_URL}/{SDL_QUERY_ID}", status_code=204)
+
+
+def test_run_sdl_query_log_polls_until_data_is_ready_and_deletes_the_query(mocker, requests_mock):
+    """
+    Given
+        - a LOG query whose data is not ready on launch and is ready on the second poll
+    When
+        - running sentinelone-run-sdl-query
+    Then
+        - the launch goes to the console host outside of /web/api, with the token as a Bearer token
+        - every poll sends the forward tag, and the query is deleted at the end
+        - the events are returned flattened
+    """
+    mocker.patch.object(time, "sleep")
+    delete_mock = _mock_sdl_query_flow(
+        requests_mock,
+        [
+            {"json": {"id": SDL_QUERY_ID, "data": None}},
+            {"json": {"id": SDL_QUERY_ID, "data": SDL_LOG_DATA}},
+        ],
+    )
+
+    result = sentinelone_v2.run_sdl_query(
+        _make_client(),
+        {"query_type": "LOG", "query": "event.type = 'Process Creation'", "limit": "2", "account_ids": "100000000000000001"},
+    )
+
+    launch_request = requests_mock.request_history[0]
+    assert launch_request.url == SDL_QUERIES_URL
+    assert launch_request.headers["Authorization"] == "Bearer token"
+    assert launch_request.json() == {
+        "queryType": "LOG",
+        "startTime": "1h",
+        "endTime": "0h",
+        "scheme": "edr",
+        "tenant": True,
+        "queryPriority": "LOW",
+        "accountIds": ["100000000000000001"],
+        "log": {"filter": "event.type = 'Process Creation'", "limit": 2, "ascending": False},
+    }
+    poll_requests = [request for request in requests_mock.request_history if request.method == "GET"]
+    assert len(poll_requests) == 2
+    assert all(request.headers["X-Dataset-Query-Forward-Tag"] == SDL_FORWARD_TAG for request in poll_requests)
+    assert delete_mock.call_count == 1
+    assert delete_mock.last_request.headers["X-Dataset-Query-Forward-Tag"] == SDL_FORWARD_TAG
+
+    assert result.outputs_prefix == "SentinelOne.SDLQuery"
+    assert result.outputs["ID"] == SDL_QUERY_ID
+    assert result.outputs["Results"] == [
+        {"Timestamp": 1000, "src.process.name": "a.exe", "event.type": "Process Creation"},
+        {"Timestamp": 2000, "src.process.name": "b.exe", "event.type": "Process Creation"},
+    ]
+
+
+def test_run_sdl_query_pq_returns_rows_when_the_data_has_columns_and_values(mocker, requests_mock):
+    """
+    Given
+        - a PQ query whose data is ready on launch, with columns and values
+    When
+        - running sentinelone-run-sdl-query
+    Then
+        - no poll is needed, the PQ is sent as a TABLE and the values are returned as rows
+    """
+    mocker.patch.object(time, "sleep")
+    data = {"columns": [{"name": "name"}, {"name": "ct"}], "values": [["a.exe", 3], ["b.exe", 1]]}
+    delete_mock = _mock_sdl_query_flow(requests_mock, [], launch_data=data)
+
+    result = sentinelone_v2.run_sdl_query(_make_client(), {"query": "event.type = 'x' | group ct = count() by name"})
+
+    assert requests_mock.request_history[0].json()["pq"] == {
+        "query": "event.type = 'x' | group ct = count() by name",
+        "resultType": "TABLE",
+    }
+    assert [request.method for request in requests_mock.request_history] == ["POST", "DELETE"]
+    assert delete_mock.call_count == 1
+    assert result.outputs["Results"] == [{"name": "a.exe", "ct": 3}, {"name": "b.exe", "ct": 1}]
+
+
+def test_run_sdl_query_returns_unexpected_pq_data_unchanged(mocker, requests_mock):
+    """
+    Given
+        - a PQ query whose data does not have columns and values
+    When
+        - running sentinelone-run-sdl-query
+    Then
+        - the data is returned as received, in the context and the readable output
+    """
+    mocker.patch.object(time, "sleep")
+    data = {"somethingElse": [1, 2]}
+    _mock_sdl_query_flow(requests_mock, [], launch_data=data)
+
+    result = sentinelone_v2.run_sdl_query(_make_client(), {"query": "event.type = 'x'"})
+
+    assert result.outputs["Results"] == data
+    assert '"somethingElse"' in result.readable_output
+
+
+def test_run_sdl_query_times_out_and_still_deletes_the_query(mocker, requests_mock):
+    """
+    Given
+        - a query whose data is never ready
+    When
+        - running sentinelone-run-sdl-query with a short timeout
+    Then
+        - an error is raised, and the query is deleted anyway
+    """
+    mocker.patch.object(time, "sleep")
+    clock = iter(range(1000, 100000, 100))
+    mocker.patch.object(time, "time", side_effect=lambda: next(clock))
+    delete_mock = _mock_sdl_query_flow(requests_mock, [{"json": {"id": SDL_QUERY_ID, "data": None}}])
+
+    with pytest.raises(sentinelone_v2.DemistoException, match="did not complete within 5 seconds"):
+        sentinelone_v2.run_sdl_query(_make_client(), {"query": "event.type = 'x'", "timeout": "5"})
+
+    assert delete_mock.call_count == 1
+
+
+def test_run_sdl_query_raises_the_error_reported_by_the_api(mocker, requests_mock):
+    """
+    Given
+        - a poll response that reports an error and has no data
+    When
+        - running sentinelone-run-sdl-query
+    Then
+        - the error message is raised, and the query is deleted
+    """
+    mocker.patch.object(time, "sleep")
+    delete_mock = _mock_sdl_query_flow(
+        requests_mock, [{"json": {"id": SDL_QUERY_ID, "data": None, "error": {"message": "bad filter"}}}]
+    )
+
+    with pytest.raises(sentinelone_v2.DemistoException, match="bad filter"):
+        sentinelone_v2.run_sdl_query(_make_client(), {"query": "event.type = 'x'"})
+
+    assert delete_mock.call_count == 1
+
+
+def test_run_sdl_query_ignores_a_failure_to_delete_the_query(mocker, requests_mock):
+    """
+    Given
+        - a completed query whose delete request fails
+    When
+        - running sentinelone-run-sdl-query
+    Then
+        - the results are still returned
+    """
+    mocker.patch.object(time, "sleep")
+    _mock_sdl_query_flow(requests_mock, [], launch_data=SDL_LOG_DATA)
+    requests_mock.delete(f"{SDL_QUERIES_URL}/{SDL_QUERY_ID}", status_code=500, json={})
+
+    result = sentinelone_v2.run_sdl_query(_make_client(), {"query_type": "LOG", "query": "event.type = 'x'"})
+
+    assert len(result.outputs["Results"]) == 2
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        ({"query": "x", "query_type": "OTHER"}, "Invalid query_type"),
+        ({"query": "  "}, "query cannot be empty"),
+        ({}, "query cannot be empty"),
+    ],
+)
+def test_run_sdl_query_rejects_invalid_arguments_without_calling_the_api(requests_mock, args, message):
+    """
+    Given
+        - an invalid query type or an empty query
+    When
+        - running sentinelone-run-sdl-query
+    Then
+        - an error is raised and no request is sent
+    """
+    with pytest.raises(sentinelone_v2.DemistoException, match=message):
+        sentinelone_v2.run_sdl_query(_make_client(), args)
+
+    assert requests_mock.call_count == 0
+
+
+def test_run_sdl_query_fails_when_the_api_returns_no_query_id(mocker, requests_mock):
+    """
+    Given
+        - a launch response without a query ID
+    When
+        - running sentinelone-run-sdl-query
+    Then
+        - an error is raised and no poll or delete request is sent
+    """
+    mocker.patch.object(time, "sleep")
+    requests_mock.post(SDL_QUERIES_URL, json={"data": None})
+
+    with pytest.raises(sentinelone_v2.DemistoException, match="did not return a query ID"):
+        sentinelone_v2.run_sdl_query(_make_client(), {"query": "event.type = 'x'"})
+
+    assert requests_mock.call_count == 1
